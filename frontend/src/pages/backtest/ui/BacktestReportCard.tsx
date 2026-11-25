@@ -3,7 +3,7 @@ import { timeframeLabels } from '@/entities/strategy';
 import { useDisplayTimeZone } from '@/shared/api';
 import { displayTimeFormatter } from '@/shared/lib/display-time';
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/shared/ui';
-import type { BacktestReport } from '../api/backtest-api';
+import type { BacktestExecution, BacktestReport } from '../api/backtest-api';
 import { calendarDay } from '../lib/calendar-day';
 import { BacktestCoverageNotice } from './BacktestCoverageNotice';
 
@@ -45,6 +45,10 @@ export function BacktestReportCard({
   const formatTime = useMemo(() => displayTimeFormatter(timeZone), [timeZone]);
   const currencyCode = currency.toUpperCase();
   const money = (value: number) => `${moneyFormat.format(value)} ${currencyCode}`;
+  const executionCounts = new Map<BacktestExecution['reason'], number>();
+  for (const { reason } of executions)
+    executionCounts.set(reason, (executionCounts.get(reason) ?? 0) + 1);
+
   return (
     <Card>
       <CardHeader>
@@ -105,6 +109,18 @@ export function BacktestReportCard({
         <Suspense fallback={<p role="status">Загружаем график…</p>}>
           <BacktestCharts report={report} dark={dark} timeZone={timeZone} />
         </Suspense>
+        {executionCounts.size > 0 && (
+          <ul aria-label="Исполнения по причинам" className="flex flex-wrap gap-2">
+            {Array.from(executionCounts, ([reason, count]) => (
+              <li key={reason}>
+                <Badge variant="secondary">
+                  {reasons[reason]} ·{' '}
+                  <span className="tabular-nums">{count.toLocaleString('ru-RU')}</span>
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        )}
         {executions.length === 0 ? (
           <p className="text-sm text-muted-foreground">Исполнений за период нет.</p>
         ) : (

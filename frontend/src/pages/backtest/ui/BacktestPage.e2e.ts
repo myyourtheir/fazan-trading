@@ -204,6 +204,7 @@ test('the owner can run a backtest without saving settings or selecting an accou
   await expect(page.getByText(/Стратегия готова к торговле с .*16:00 GMT\+3/)).toBeVisible();
   await expect(page.getByText(/Комиссия 0,0123%/)).toBeVisible();
   await expect(page.getByRole('cell', { name: '0,3801' })).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Исполнения по причинам' })).toHaveText('Вход · 1');
   await expect(page.getByText('Макс. просадка')).toBeVisible();
   await expect(
     page.getByRole('img', { name: 'График стоимости счёта' }).locator('canvas').first(),
