@@ -186,7 +186,7 @@ test('backtest uses saved profiles and links only the Improved Surfing report ch
   await expect(page.getByLabel('Торговать по выходным')).toBeChecked();
   await expect(page.getByLabel('Начальные свободные деньги, ₽')).toHaveValue('100000');
 
-  const range = page.getByLabel('Диапазон дат');
+  const range = page.getByRole('button', { name: 'Выбрать даты в календаре' });
   await range.click();
   await page.getByRole('button', { name: /18/ }).click();
   await page.getByRole('button', { name: /19/ }).click();
@@ -289,7 +289,8 @@ test('backtest uses saved profiles and links only the Improved Surfing report ch
   await kind.selectOption('surfing');
   await expect(page.getByLabel('Объём, лотов')).toHaveValue('3');
   await expect(page.getByLabel('Период EMA')).toHaveValue('44');
-  await expect(range).toHaveText('18.11.2026 — 19.11.2026');
+  await expect(page.getByLabel('Дата начала')).toHaveValue('18.11.2026');
+  await expect(page.getByLabel('Дата окончания')).toHaveValue('19.11.2026');
   await expect(page.getByLabel('Комиссия, %')).toHaveValue('0.1');
   await expect(page.getByLabel('Проскальзывание, шагов цены')).toHaveValue('2');
   await run.click();

@@ -22,6 +22,7 @@ import {
   CardHeader,
   CardTitle,
   Field,
+  FieldError,
   FieldGroup,
   FieldLabel,
   Input,
@@ -34,7 +35,7 @@ import {
   type BacktestRequest,
   type BacktestReport,
 } from '../api/backtest-api';
-import { calendarDay } from '../lib/calendar-day';
+import { calendarDay, formatCalendarInput, parseCalendarDay } from '../lib/calendar-day';
 import { BacktestReportCard } from './BacktestReportCard';
 import { DateRangePicker } from './DateRangePicker';
 import { ImprovedBacktestFields, type ImprovedDraft } from './ImprovedBacktestFields';
@@ -55,6 +56,16 @@ const runErrors = {
     'Нет параметров контракта для пересчёта цены в деньги. Выберите другой контракт.',
   SANDBOX_OPERATION_REJECTED: 'Песочница отклонила запрос истории. Проверьте контракт и период.',
 } as const;
+
+const moscowDateFormatter = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: backtestTimeZone,
+  dateStyle: 'short',
+});
+
+function dateInputError(value: string, day: string | undefined, today: string) {
+  if (value && !day) return 'Введите существующую дату в формате ДД.ММ.ГГГГ.';
+  if (day && day >= today) return 'Выберите полностью завершившиеся дни по Москве.';
+}
 
 function errorData(error: unknown) {
   return typeof error === 'object' && error && 'data' in error ? error.data : null;
@@ -133,10 +144,18 @@ export function BacktestForm({
   const [lots, setLots] = useState(profile.lots);
   const [improved, setImproved] = useState(() => improvedDraft(config.profiles));
   const [initialMoney, setInitialMoney] = useState('100000');
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+  const [fromInput, setFromInput] = useState('');
+  const [toInput, setToInput] = useState('');
+  const [today, setToday] = useState(() => moscowDateFormatter.format(Date.now()));
   const [commission, setCommission] = useState('0');
   const [slippage, setSlippage] = useState('0');
+
+  const from = parseCalendarDay(fromInput);
+  const to = parseCalendarDay(toInput);
+  const fromError = dateInputError(fromInput, from, today);
+  const toError =
+    dateInputError(toInput, to, today) ??
+    (from && to && to < from ? 'Дата окончания должна быть не раньше даты начала.' : undefined);
 
   const futures = strategyApi.useSearchFuturesQuery(query || skipToken);
   const limits = backtestApi.useBacktestLimitsQuery();
@@ -167,6 +186,14 @@ export function BacktestForm({
     code === 'BACKTEST_CANDLES_MISSING' ||
     code === 'BACKTEST_NO_CONFIRMED_INTERVALS' ||
     code === 'BACKTEST_WARMUP_MISSING';
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setToday(moscowDateFormatter.format(Date.now())),
+      60_000,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+
   useEffect(() => {
     if ([futures.error, limits.error, result.error].some((error) => hasStatus(error, 401))) {
       refreshSession();
@@ -199,6 +226,8 @@ export function BacktestForm({
       !int(ema, 1, maxPeriod) ||
       !from ||
       !to ||
+      fromError ||
+      toError ||
       commission === '' ||
       slippage === '' ||
       !Number.isFinite(costs) ||
@@ -424,18 +453,43 @@ export function BacktestForm({
                     onChange={(event) => setInitialMoney(event.target.value)}
                   />
                 </Field>
-                <Field>
-                  <FieldLabel htmlFor="backtest-range">Диапазон дат</FieldLabel>
-                  <DateRangePicker
-                    id="backtest-range"
-                    describedBy="backtest-period"
-                    from={from}
-                    to={to}
-                    timeZone={backtestTimeZone}
-                    onChange={(nextFrom, nextTo) => {
-                      setFrom(nextFrom);
-                      setTo(nextTo);
-                    }}
+                <Field className="min-w-0 sm:col-span-2" aria-label="Диапазон дат">
+                  <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
+                    {(
+                      [
+                        ['backtest-from', 'Дата начала', fromInput, setFromInput, fromError],
+                        ['backtest-to', 'Дата окончания', toInput, setToInput, toError],
+                      ] as const
+                    ).map(([id, label, value, setValue, error]) => (
+                      <Field key={id}>
+                        <FieldLabel htmlFor={id}>{label}</FieldLabel>
+                        <Input
+                          id={id}
+                          placeholder="ДД.ММ.ГГГГ"
+                          required
+                          value={value}
+                          aria-invalid={Boolean(error)}
+                          aria-describedby={
+                            error ? 'backtest-period backtest-date-error' : 'backtest-period'
+                          }
+                          onChange={(event) => setValue(event.target.value)}
+                        />
+                      </Field>
+                    ))}
+                    <DateRangePicker
+                      describedBy="backtest-period"
+                      from={from}
+                      to={to}
+                      today={today}
+                      onChange={(nextFrom, nextTo) => {
+                        setFromInput(formatCalendarInput(nextFrom));
+                        setToInput(formatCalendarInput(nextTo));
+                      }}
+                    />
+                  </div>
+                  <FieldError
+                    id="backtest-date-error"
+                    errors={[fromError && { message: fromError }, toError && { message: toError }]}
                   />
                 </Field>
                 <Field>
