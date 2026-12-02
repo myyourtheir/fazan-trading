@@ -19,6 +19,7 @@ import {
 } from '@/shared/lib/price-chart';
 import type { BacktestExecution, HistoricalCandle } from '../api/backtest-api';
 import type { Timeframe } from '@/entities/strategy';
+import { executionDirections, executionReasons } from '../lib/execution-labels';
 import type { BacktestChartLink } from '../lib/link-backtest-charts';
 import { addSpacedCandles } from '../lib/spaced-candles';
 import { HistoryCandleDetails } from './HistoryCandleDetails';
@@ -28,6 +29,14 @@ const intervalMs: Record<Timeframe, number> = {
   '15m': 900_000,
   '30m': 1_800_000,
   '1h': 3_600_000,
+};
+
+type ExecutionHover = {
+  executions: BacktestExecution[];
+  execution: BacktestExecution;
+  x: number;
+  y: number;
+  above: boolean;
 };
 
 export default function HistoryChart({
@@ -56,6 +65,8 @@ export default function HistoryChart({
   const lastCandle = candles.at(-1);
   const lastCandleDown = lastCandle !== undefined && lastCandle.close < lastCandle.open;
   const [hover, setHover] = useState<{ link: BacktestChartLink; time: number }>();
+  const [executionHover, setExecutionHover] = useState<ExecutionHover>();
+  const tooltip = executionHover?.executions === executions ? executionHover : undefined;
   const candlesByTime = useMemo(
     () =>
       link ? new Map<number, HistoricalCandle>(candles.map((c) => [chartTime(c.time), c])) : null,
@@ -113,14 +124,35 @@ export default function HistoryChart({
     if (!link) chartRef.current?.timeScale().fitContent();
   }, [candles, link, candleMinutes]);
   useEffect(() => {
+    const chart = chartRef.current;
+    const element = container.current;
+    if (!chart || !element) return;
     markersRef.current?.setMarkers(
-      executions.map(({ time, direction }) => ({
+      executions.map(({ time, direction }, index) => ({
+        id: String(index),
         time: chartTime(Math.floor(time / intervalMs[timeframe]) * intervalMs[timeframe]),
         position: direction === 'buy' ? ('belowBar' as const) : ('aboveBar' as const),
         shape: direction === 'buy' ? ('arrowUp' as const) : ('arrowDown' as const),
         color: direction === 'buy' ? '#22c55e' : '#ef4444',
       })),
     );
+    const onHover = ({ point, hoveredInfo }: MouseEventParams<Time>) => {
+      const id = hoveredInfo?.objectKind === 'series-marker' ? hoveredInfo.objectId : undefined;
+      const execution = typeof id === 'string' ? executions[Number(id)] : undefined;
+      setExecutionHover(
+        point && execution
+          ? {
+              executions,
+              execution,
+              x: point.x,
+              y: point.y,
+              above: point.y > element.clientHeight / 2,
+            }
+          : undefined,
+      );
+    };
+    chart.subscribeCrosshairMove(onHover);
+    return () => chart.unsubscribeCrosshairMove(onHover);
   }, [executions, timeframe, link]);
   useEffect(() => {
     if (!container.current) return;
@@ -133,12 +165,29 @@ export default function HistoryChart({
 
   return (
     <figure className="min-w-0">
-      <div
-        ref={container}
-        className="h-96 w-full"
-        role="img"
-        aria-label="График исторических свечей и EMA"
-      />
+      <div className="relative">
+        <div
+          ref={container}
+          className="h-96 w-full"
+          role="img"
+          aria-label="График исторических свечей и EMA"
+        />
+        {tooltip && (
+          <div
+            role="tooltip"
+            className="pointer-events-none absolute z-10 w-48 max-w-full rounded-lg bg-popover px-3 py-2 text-xs text-popover-foreground shadow-md ring-1 ring-foreground/10"
+            style={{
+              left: `clamp(0px, ${tooltip.x}px - 6rem, 100% - 12rem)`,
+              top: tooltip.y,
+              transform: tooltip.above ? 'translateY(calc(-100% - 8px))' : 'translateY(8px)',
+            }}
+          >
+            <div className="font-medium">{executionReasons[tooltip.execution.reason]}</div>
+            <div>{executionDirections[tooltip.execution.direction]}</div>
+            <div>Лотов: {tooltip.execution.lots.toLocaleString('ru-RU')}</div>
+          </div>
+        )}
+      </div>
       {link && <HistoryCandleDetails candle={hovered} timeZone={timeZone} />}
       <figcaption className="text-xs text-muted-foreground">Время: {timeZone}</figcaption>
     </figure>

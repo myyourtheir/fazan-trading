@@ -5,17 +5,10 @@ import { displayTimeFormatter } from '@/shared/lib/display-time';
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/shared/ui';
 import type { BacktestExecution, BacktestReport } from '../api/backtest-api';
 import { calendarDay } from '../lib/calendar-day';
+import { executionDirections, executionReasons } from '../lib/execution-labels';
 import { BacktestCoverageNotice } from './BacktestCoverageNotice';
 
 const BacktestCharts = lazy(() => import('./BacktestCharts'));
-const reasons = {
-  entry: 'Вход',
-  'add-on': 'Добор',
-  'reversal-exit': 'Выход при развороте',
-  'reversal-entry': 'Вход при развороте',
-  gap: 'Гэп',
-  stop: 'Стоп',
-} as const;
 
 const moneyFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 const preciseFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 4 });
@@ -114,7 +107,7 @@ export function BacktestReportCard({
             {Array.from(executionCounts, ([reason, count]) => (
               <li key={reason}>
                 <Badge variant="secondary">
-                  {reasons[reason]} ·{' '}
+                  {executionReasons[reason]} ·{' '}
                   <span className="tabular-nums">{count.toLocaleString('ru-RU')}</span>
                 </Badge>
               </li>
@@ -141,10 +134,8 @@ export function BacktestReportCard({
                 {executions.map((execution, index) => (
                   <tr key={index} className="border-t">
                     <td className="py-1 pr-4">{formatTime(execution.time)}</td>
-                    <td className="py-1 pr-4">{reasons[execution.reason]}</td>
-                    <td className="py-1 pr-4">
-                      {execution.direction === 'buy' ? 'Покупка' : 'Продажа'}
-                    </td>
+                    <td className="py-1 pr-4">{executionReasons[execution.reason]}</td>
+                    <td className="py-1 pr-4">{executionDirections[execution.direction]}</td>
                     <td className="py-1 pr-4 text-right">{execution.lots}</td>
                     <td className="py-1 pr-4 text-right">
                       {preciseFormat.format(execution.price)}

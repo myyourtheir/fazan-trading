@@ -42,7 +42,28 @@ function reportFor(parameters: BacktestRequest, minutes = 120): BacktestReport {
       close: 103 + i,
       ema: 101 + i,
     })),
-    executions: [],
+    executions:
+      parameters.kind === 'improved-surfing'
+        ? [
+            { time: start, direction: 'buy', lots: 1, price: 100, commission: 0, reason: 'entry' },
+            {
+              time: start + 60 * minute,
+              direction: 'sell',
+              lots: 1,
+              price: 102,
+              commission: 0,
+              reason: 'reversal-exit',
+            },
+            {
+              time: start + 60 * minute,
+              direction: 'sell',
+              lots: 2,
+              price: 102,
+              commission: 0,
+              reason: 'reversal-entry',
+            },
+          ]
+        : [],
     equity: Array.from({ length: minutes + 1 }, (_, i) => ({
       time: start + i * minute,
       value: 100_000 + i,
@@ -255,6 +276,40 @@ test('backtest uses saved profiles and links only the Improved Surfing report ch
   await expect(candleValues.first()).toHaveText('—');
   await expect.poll(() => canvasText(history, 'hoverTime')).toEqual([]);
   await expect.poll(() => canvasText(equity, 'hoverTime')).toEqual([]);
+
+  const pane = history.locator('canvas').first();
+  await pane.scrollIntoViewIfNeeded();
+  // Find the two rendered sell arrows on the same candle without assuming chart coordinates.
+  const sellArrows = await pane.evaluate((canvas: HTMLCanvasElement) => {
+    const { width, height } = canvas;
+    const pixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data;
+    const arrows: { x: number; top: number; bottom: number }[] = [];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const offset = (y * width + x) * 4;
+        if (pixels[offset] !== 239 || pixels[offset + 1] !== 68 || pixels[offset + 2] !== 68)
+          continue;
+        const arrow = arrows.at(-1);
+        if (arrow?.bottom === y - 1) arrow.bottom = y;
+        else arrows.push({ x, top: y, bottom: y });
+        break;
+      }
+    }
+    const bounds = canvas.getBoundingClientRect();
+    return arrows.map(({ x, top, bottom }) => ({
+      x: bounds.x + ((x + 0.5) * bounds.width) / width,
+      y: bounds.y + (((top + bottom + 1) / 2) * bounds.height) / height,
+    }));
+  });
+  expect(sellArrows).toHaveLength(2);
+  const [reversalEntry, reversalExit] = sellArrows;
+  const tooltip = page.getByRole('tooltip');
+  await page.mouse.move(reversalExit!.x, reversalExit!.y);
+  await expect(tooltip).toHaveText('Выход при разворотеПродажаЛотов: 1');
+  await page.mouse.move(reversalEntry!.x, reversalEntry!.y);
+  await expect(tooltip).toHaveText('Вход при разворотеПродажаЛотов: 2');
+  await hover(history, 0.5);
+  await expect(tooltip).toBeHidden();
 
   await hover(equity, 0.5);
   await page.mouse.wheel(0, -800);
