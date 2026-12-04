@@ -176,6 +176,26 @@ for (const { open, gap } of [
   });
 }
 
+test('a stop at the bucket opening still allows a separate closing crossing', async () => {
+  const opening = start + 2 * hour;
+  const { backtest } = historicalFixture([
+    ...warmup,
+    cross,
+    bar(start + hour, 101, 102),
+    bar(opening, 90, 90),
+    bar(opening + hour, 90),
+  ]);
+  const report = await backtest.run(improvedRun);
+  assert.deepEqual(
+    report.executions.map(({ reason, time, direction }) => [reason, time, direction]),
+    [
+      ['entry', start + hour, 'buy'],
+      ['stop', opening, 'sell'],
+      ['entry', opening + hour, 'sell'],
+    ],
+  );
+});
+
 test('a closing crossing can open a new position after an intrabar stop', async () => {
   const stoppedCandle = start + hour;
   const { backtest, minutes } = historicalFixture([

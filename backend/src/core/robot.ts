@@ -202,6 +202,7 @@ type LiveSession<H> = {
   since: number;
   queued?: H;
   queuedFresh?: number;
+  stopCloseRetry?: { time: number; revision: number };
   queuedOpen?: MarketHistory['candles'][number];
   checkDeferredClose?: boolean;
   revision?: number;
@@ -1215,6 +1216,9 @@ export class Robot<
       )
         session.queuedFresh = undefined;
       if (initialSnapshot) return;
+      const retry = session.stopCloseRetry;
+      session.stopCloseRetry = undefined;
+      if (retry && retry.revision === (session.revision ?? 0)) freshCandleTime ??= retry.time;
       if (openedCandleTime !== undefined && this.protection) {
         const open = (history as unknown as MarketHistory).candles?.find(
           (candle) => candle.time === openedCandleTime && !candle.complete,
@@ -1330,7 +1334,6 @@ export class Robot<
     );
     const revision = session.revision ?? 0;
     if (crossing || this.protection) {
-      run.lastAttemptedCandleOpenMs = fresh;
       this.runMarketOperation(
         run,
         session,
@@ -1360,10 +1363,7 @@ export class Robot<
       !live()
     )
       return;
-    if (side * (opened.open - protection.stop) <= 0) {
-      run.blockedThrough = opened.time;
-      return;
-    }
+    if (side * (opened.open - protection.stop) <= 0) return;
     if (
       !gapAgainstPosition(
         side,
@@ -1429,6 +1429,11 @@ export class Robot<
     const current = () => live() && this.signalCurrent(run, session, time, revision, this.now());
     if (this.protection) {
       const protection = await this.checkLiveProtection(run, live, time);
+      if (protection === null && crossing && current()) {
+        session.stopCloseRetry = { time, revision };
+        return;
+      }
+      run.lastAttemptedCandleOpenMs = time;
       if (!this.protection) {
         if (crossing && time > (run.blockedThrough ?? -Infinity) && current())
           await this.trade(run, session, crossing, revision);
@@ -1483,11 +1488,12 @@ export class Robot<
       }
       this.publish();
       if (
-        (outcome.kind !== 'market' && !this.intrabarStopClosedPosition(run, time, evidence)) ||
+        (outcome.kind !== 'market' && !this.stopClosedDuringCandle(run, time, evidence)) ||
         !dispatch()
       )
         return;
     }
+    run.lastAttemptedCandleOpenMs = time;
     if (crossing && time > (run.blockedThrough ?? -Infinity))
       await this.trade(run, session, crossing, revision);
   }
@@ -1576,13 +1582,13 @@ export class Robot<
         protection.state !== 'rejected') ||
       (observation.status === 'triggered' && observation.childStatus !== 'terminal')
     )
-      return;
+      return null;
     const evidence = await this.proveStopInactive(run.config, protection, live, false, true);
     // The next opening can be processed before the preceding close signal is drained.
     const previousTime = time - timeframeMs[run.config.timeframe];
     if (
-      !this.intrabarStopClosedPosition(run, time, evidence) &&
-      !(atOpening && this.intrabarStopClosedPosition(run, previousTime, evidence))
+      !this.stopClosedDuringCandle(run, time, evidence) &&
+      !(atOpening && this.stopClosedDuringCandle(run, previousTime, evidence))
     )
       run.blockedThrough = Math.max(run.blockedThrough ?? -Infinity, time);
     if (
@@ -1605,7 +1611,7 @@ export class Robot<
     this.publish();
   }
 
-  private intrabarStopClosedPosition(
+  private stopClosedDuringCandle(
     run: Run<C, H>,
     time: number,
     evidence: Awaited<ReturnType<Robot<C, HistoryEntry, H>['proveStopInactive']>>,
@@ -1615,7 +1621,7 @@ export class Robot<
     return (
       evidence.fromPosition === 0 &&
       triggeredAt !== undefined &&
-      triggeredAt > time &&
+      triggeredAt >= time &&
       triggeredAt < time + timeframeMs[run.config.timeframe] &&
       triggeredAt <= this.now()
     );

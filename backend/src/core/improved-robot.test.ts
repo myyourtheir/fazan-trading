@@ -580,7 +580,7 @@ test('margin lost during preflight restores the old stop level without increasin
   assert.equal(h.orders.length, 1);
 });
 
-test('a native stop at the opening takes priority over the gap and suppresses the closing reversal', async () => {
+test('a native stop at the opening wins over the gap and needs a timestamp for closing reentry', async () => {
   let hit = false;
   const h = setup({
     nativeProtection: true,
@@ -618,7 +618,7 @@ for (const { offset, nextOpening } of [
   { offset: hour, nextOpening: false },
   { offset: undefined, nextOpening: false },
 ]) {
-  test(`a closing crossing requires a proven intrabar stop (offset ${offset}, next opening ${nextOpening})`, async () => {
+  test(`a closing crossing requires a proven stop before the close (offset ${offset}, next opening ${nextOpening})`, async () => {
     let hit = false;
     const time = start + 2 * hour;
     const h = setup({
@@ -654,7 +654,7 @@ for (const { offset, nextOpening } of [
 
     assert.deepEqual(
       h.orders.map(({ direction, fromPosition }) => [direction, fromPosition]),
-      offset === hour / 2
+      offset === hour / 2 || offset === 0
         ? [
             ['buy', 0],
             ['sell', 0],
@@ -664,6 +664,49 @@ for (const { offset, nextOpening } of [
     assert.equal(h.events.includes('cancel-stop'), false);
   });
 }
+
+test('a closing signal waits for the opening stop child to finish', async () => {
+  let childStatus: 'active' | 'terminal' | undefined;
+  const time = start + 2 * hour;
+  const h = setup({
+    nativeProtection: true,
+    submitProtection: 'confirmed',
+    lookup: () =>
+      childStatus ? { status: 'triggered', childId: 'native', childStatus } : { status: 'active' },
+    closeEvidence: async () => ({
+      status: 'triggered',
+      childIds: ['native'],
+      triggeredAtMs: time,
+    }),
+    childEvidence: async () => ({ terminal: true, executedLots: 8 }),
+  });
+  await enterLong(h);
+  childStatus = 'active';
+  const stopped = candle(time, 90);
+  h.emit(
+    {
+      stream: 'live',
+      history: history([{ ...stopped, complete: false }]),
+      openedCandleTime: time,
+    },
+    time,
+  );
+  await setImmediate();
+  await complete(h, stopped);
+  assert.deepEqual(
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [8],
+  );
+
+  childStatus = 'terminal';
+  h.setPosition(0);
+  h.emit({ stream: 'live', history: history([stopped]) }, time + hour + 1);
+  await setImmediate();
+  assert.deepEqual(
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [8, -10],
+  );
+});
 
 for (const when of ['within the candle', 'after the next close', 'after reconnect'] as const) {
   test(`a deferred reversal reconciles the same order ${when}`, async () => {

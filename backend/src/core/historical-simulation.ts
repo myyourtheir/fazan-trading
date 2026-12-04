@@ -182,7 +182,7 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
     };
     // Protection already in force has priority at the opening print, including after breaks.
     const stoppedAtOpen = model !== null && model.side * (open - model.stop) <= 0;
-    if (stoppedAtOpen) protect('stop', open, atBucketOpen);
+    if (stoppedAtOpen) protect('stop', open, false);
     else if (
       model &&
       atBucketOpen &&
@@ -221,7 +221,7 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
 
     if (model) {
       const stop = model.stop;
-      if (model.side * (open - stop) <= 0) protect('stop', open, atBucketOpen);
+      if (model.side * (open - stop) <= 0) protect('stop', open, false);
       else if (model.side === 1 ? low <= stop : high >= stop) protect('stop', stop, false);
     }
     equity.push({ time: time + minute, value: mark(bar.close) });
