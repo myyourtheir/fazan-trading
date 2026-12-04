@@ -228,6 +228,153 @@ test('unconfirmed minute buckets are excluded without treating silence in both f
   );
 });
 
+const improvedWarmup = [
+  historicalBar(moscowMidnight - 2 * hour, 101),
+  historicalBar(moscowMidnight - hour, 99),
+];
+const improvedCross = historicalBar(historyStart, 99, 101);
+
+async function runImprovedBacktest(
+  t: TestContext,
+  backtest: HistoricalBacktest,
+  parameters = improvedRun,
+) {
+  const { request, authorize } = await serve(t, data().broker, undefined, backtest);
+  const response = await request('backtest/run', parameters, await authorize());
+  assert.equal(response.status, 200);
+  return response.body as Awaited<ReturnType<HistoricalBacktest['run']>>;
+}
+
+for (const { open, gap } of [
+  { open: 102, gap: false },
+  { open: 102.1, gap: false },
+  { open: 102.5, gap: true },
+]) {
+  test(`historical opening at ${open} checks the price step for a short gap`, async (t) => {
+    const fixture = historicalFixture([
+      historicalBar(moscowMidnight - 2 * hour, 99),
+      historicalBar(moscowMidnight - hour, 101),
+      historicalBar(historyStart, 101, 99),
+      historicalBar(historyStart + hour, 99, 102),
+      // A new calculation session discards the preceding close signal.
+      historicalBar(historyStart + 3 * hour, open),
+    ]);
+    const result = await runImprovedBacktest(t, fixture.backtest);
+    assert.deepEqual(
+      result.executions.map(({ reason }) => reason),
+      gap ? ['entry', 'gap', 'reversal-entry'] : ['entry'],
+    );
+  });
+}
+
+test('a gap closes the accumulated long and opens a short with separate execution costs', async (t) => {
+  const opening = historyStart + 3 * hour;
+  const fixture = historicalFixture(
+    [
+      ...improvedWarmup,
+      improvedCross,
+      historicalBar(historyStart + hour, 101, 109),
+      historicalBar(historyStart + 2 * hour, 109, 110),
+      historicalBar(opening, 100, 103),
+      historicalBar(opening + hour, 104),
+    ],
+    { pointValue: 3 },
+  );
+  const report = await runImprovedBacktest(t, fixture.backtest, {
+    ...improvedRun,
+    commission: 0.1,
+    slippage: 1,
+  });
+  assert.deepEqual(
+    report.executions.map(({ reason, time, direction, lots, price }) => [
+      reason,
+      time,
+      direction,
+      lots,
+      price,
+    ]),
+    [
+      ['entry', historyStart + hour, 'buy', 2, 101.5],
+      ['add-on', historyStart + 2 * hour, 'buy', 2, 109.5],
+      ['gap', opening, 'sell', 4, 99.5],
+      ['reversal-entry', opening, 'sell', 2, 99.5],
+    ],
+  );
+  for (const fill of report.executions.slice(2))
+    assert.equal(fill.commission, fill.price * fill.lots * 3 * 0.001);
+});
+
+test('an upwards gap closes the accumulated short and opens a long', async (t) => {
+  const opening = historyStart + 3 * hour;
+  const fixture = historicalFixture(
+    [
+      historicalBar(moscowMidnight - 2 * hour, 99),
+      historicalBar(moscowMidnight - hour, 101),
+      historicalBar(historyStart, 101, 99),
+      historicalBar(historyStart + hour, 99, 91),
+      historicalBar(historyStart + 2 * hour, 91, 90),
+      historicalBar(opening, 100, 97),
+    ],
+    { pointValue: 3 },
+  );
+  const report = await runImprovedBacktest(t, fixture.backtest);
+  assert.deepEqual(
+    report.executions.map(({ reason, direction, lots }) => [reason, direction, lots]),
+    [
+      ['entry', 'sell', 3],
+      ['add-on', 'sell', 3],
+      ['gap', 'buy', 6],
+      ['reversal-entry', 'buy', 2],
+    ],
+  );
+});
+
+test('a confirmed close can reverse the position opened by a gap in that candle', async (t) => {
+  const opening = historyStart + 3 * hour;
+  const fixture = historicalFixture([
+    ...improvedWarmup,
+    improvedCross,
+    historicalBar(historyStart + hour, 101, 99),
+    historicalBar(opening, 98, 101),
+    historicalBar(opening + hour, 101),
+  ]);
+  const report = await runImprovedBacktest(t, fixture.backtest);
+  assert.deepEqual(
+    report.executions.map(({ reason, time, direction }) => [reason, time, direction]),
+    [
+      ['entry', historyStart + hour, 'buy'],
+      ['gap', opening, 'sell'],
+      ['reversal-entry', opening, 'sell'],
+      ['reversal-exit', opening + hour, 'buy'],
+      ['reversal-entry', opening + hour, 'buy'],
+    ],
+  );
+});
+
+test('a closing crossing can open a new position after an intrabar stop', async (t) => {
+  const stoppedCandle = historyStart + hour;
+  const fixture = historicalFixture([
+    ...improvedWarmup,
+    improvedCross,
+    historicalBar(stoppedCandle, 101, 98, 92),
+    historicalBar(stoppedCandle + hour, 98),
+  ]);
+  const { minutes } = fixture;
+  const stopTime = stoppedCandle + 9 * 60_000;
+  minutes.find((historicalBar) => historicalBar.time === stoppedCandle)!.low = 98;
+  minutes.find((historicalBar) => historicalBar.time === stopTime)!.low = 92;
+  const report = await runImprovedBacktest(t, fixture.backtest);
+  assert.deepEqual(
+    report.executions.map(({ reason, time, direction }) => [reason, time, direction]),
+    [
+      ['entry', stoppedCandle, 'buy'],
+      ['stop', stopTime, 'sell'],
+      ['entry', stoppedCandle + hour, 'sell'],
+    ],
+  );
+  assert.ok(report.result.position < 0);
+});
+
 test('improved surfing protects on the first confirmed price after an excluded bucket', async (t) => {
   const fixture = historicalFixture([
     historicalBar(moscowMidnight - 2 * hour, 101),

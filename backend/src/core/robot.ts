@@ -90,6 +90,7 @@ export type LiveSignal = {
   candleTime: number;
   signalTime: number;
   targetPosition: number;
+  openingPrice?: number;
   strategy: { kind: string; [key: string]: unknown };
 };
 export type FeedHistory = { instrumentUid: string; timeframe: Timeframe };
@@ -199,6 +200,12 @@ export class RobotError extends Error {
   }
 }
 
+class StopFillNotReflected extends RobotError {
+  constructor() {
+    super('ROBOT_POSITION_CHANGED');
+  }
+}
+
 type LiveSession<H> = {
   since: number;
   queued?: H;
@@ -206,6 +213,7 @@ type LiveSession<H> = {
   stopCloseRetry?: { time: number; revision: number };
   queuedOpen?: MarketHistory['candles'][number];
   checkDeferredClose?: boolean;
+  openingExitPending?: boolean;
   revision?: number;
   snapshotSeen?: boolean;
   latestCompleted?: number;
@@ -233,7 +241,6 @@ type Run<C extends TradingConfig, H> = {
   stopRecoveryAttempted?: boolean;
   deferredClose?: {
     id: string;
-    opening?: true;
     reverse?: { signal: LiveSignal; revision: number; hours?: { start: number; end: number } };
   };
 };
@@ -847,9 +854,22 @@ export class Robot<
     if (!closeProof) throw blocked();
     const executed = children.reduce((sum, child) => sum + (child.executedLots ?? NaN), 0);
     if (!Number.isSafeInteger(executed) || executed > protection.lots) throw blocked();
-    const expected = (protection.direction === 'sell' ? 1 : -1) * (protection.lots - executed);
+    const side = protection.direction === 'sell' ? 1 : -1;
+    const expected = side * (protection.lots - executed);
     const fromPosition = await this.readPosition(config, false);
-    if (fromPosition !== expected) throw new RobotError('ROBOT_POSITION_CHANGED');
+    if (fromPosition !== expected) {
+      // A fully executed stop can reach the order feed before the corresponding account update.
+      if (
+        verifyUnchanged &&
+        parent.status === 'triggered' &&
+        expected === 0 &&
+        Number.isSafeInteger(fromPosition) &&
+        side * fromPosition > 0 &&
+        Math.abs(fromPosition) <= protection.lots
+      )
+        throw new StopFillNotReflected();
+      throw new RobotError('ROBOT_POSITION_CHANGED');
+    }
     const account = {
       accountId: config.accountId,
       instrumentUid: config.instrumentUid,
@@ -1194,21 +1214,12 @@ export class Robot<
     }
     if (this.improved && run.deferredClose && !initialSnapshot) {
       session.checkDeferredClose = true;
-      if (!run.deferredClose.opening) {
+      if (!session.openingExitPending) {
         this.drainMarket(run, session, history);
         return;
       }
     }
-    if (
-      this.recovery &&
-      !run.deferredClose?.opening &&
-      !(
-        this.recovery.linkedClose &&
-        this.recovery.order.context.type === 'signal' &&
-        this.recovery.order.context.strategy.reason === 'gap'
-      )
-    )
-      return;
+    if (this.recovery && !session.openingExitPending) return;
     if (this.improved) {
       if (
         session.queuedFresh !== undefined &&
@@ -1300,7 +1311,7 @@ export class Robot<
     if (run.deferredClose) {
       if (session.checkDeferredClose) {
         session.checkDeferredClose = false;
-        if (!run.deferredClose.opening) {
+        if (!session.openingExitPending) {
           session.queuedFresh = undefined;
           session.queuedOpen = undefined;
         }
@@ -1341,7 +1352,9 @@ export class Robot<
         run,
         session,
         history,
-        this.tradeImprovedClose(run, session, fresh, crossing, revision),
+        this.tradeImprovedClose(run, session, fresh, crossing, revision).then(() => {
+          if (session.stopCloseRetry?.time !== fresh) run.lastAttemptedCandleOpenMs = fresh;
+        }),
       );
     }
   }
@@ -1366,7 +1379,11 @@ export class Robot<
     )
       return;
     const side = protection.direction === 'sell' ? 1 : -1;
-    if (side * (opened.open - protection.stop) <= 0) return;
+    const previousTime = opened.time - timeframeMs[run.config.timeframe];
+    if (side * (opened.open - protection.stop) <= 0) {
+      this.blockClosingSignalsThrough(run, previousTime);
+      return;
+    }
     if (
       !gapAgainstPosition(
         side,
@@ -1393,22 +1410,26 @@ export class Robot<
       candleTime: time,
       signalTime: time,
       targetPosition,
+      openingPrice: opened.open,
       strategy: { ...strategy, reason: 'gap-entry', atr },
     };
     const current = () =>
       live() && this.entrySignalCurrent(run, session, signal, revision, this.now());
     if (!current()) return;
+    // The preceding close shares this opening timestamp and yields to protection.
+    this.blockClosingSignalsThrough(run, previousTime);
     const reverse =
       actionableCrossing(targetPosition, opened.open, atr, this.improved!.parameters) &&
       ordinaryTradingDay(time, this.improved!.parameters.tradeWeekends)
         ? { signal, revision }
         : undefined;
+    session.openingExitPending = true;
     let closedByGap: boolean;
     try {
       const evidence = await this.proveStopInactive(run.config, protection, live, true, true);
       const native = evidence.current.closeObservation?.status === 'triggered';
       if (native && !this.stopClosedDuringCandle(run, time, evidence))
-        run.blockedThrough = Math.max(run.blockedThrough ?? -Infinity, time);
+        this.blockClosingSignalsThrough(run, time);
       const outcome = await this.closeAfterProof(run.config, evidence, live, {
         type: 'signal',
         candleTime: time,
@@ -1418,7 +1439,6 @@ export class Robot<
       if (outcome.kind === 'pending' && live()) {
         run.deferredClose = {
           id: outcome.id,
-          opening: true,
           reverse: native ? undefined : reverse,
         };
         session.checkDeferredClose = session.queuedFresh !== undefined || !!session.queuedOpen;
@@ -1426,9 +1446,11 @@ export class Robot<
       if (!this.protection && this.position === 0) run.improvedPosition = undefined;
       closedByGap = outcome.kind === 'market';
     } catch (error) {
+      if (error instanceof StopFillNotReflected) return;
       await this.refreshCloseRecovery().catch(() => {});
       throw error;
     } finally {
+      if (!run.deferredClose) session.openingExitPending = false;
       this.publish();
     }
     if (closedByGap && reverse && current()) await this.trade(run, session, signal, revision);
@@ -1476,7 +1498,6 @@ export class Robot<
         session.stopCloseRetry = { time, revision };
         return;
       }
-      run.lastAttemptedCandleOpenMs = time;
       if (!this.protection) {
         if (crossing && time > (run.blockedThrough ?? -Infinity) && current())
           await this.trade(run, session, crossing, revision);
@@ -1490,7 +1511,20 @@ export class Robot<
       const hours = await this.improved!.session(run.config, crossing.signalTime);
       if (!current() || !this.eligibleSession(hours, crossing.signalTime)) return;
       const dispatch = () => current() && this.eligibleSession(hours, crossing.signalTime);
-      const evidence = await this.proveStopInactive(run.config, protection, dispatch, true, true);
+      const evidence = await this.proveStopInactive(
+        run.config,
+        protection,
+        dispatch,
+        true,
+        true,
+      ).catch((error: unknown) => {
+        if (error instanceof StopFillNotReflected) return null;
+        throw error;
+      });
+      if (!evidence) {
+        if (current()) session.stopCloseRetry = { time, revision };
+        return;
+      }
       const native = evidence.current.closeObservation?.status === 'triggered';
       if (!native && !dispatch()) {
         await this.replaceLiveStop(run, evidence, protection.stop);
@@ -1537,7 +1571,6 @@ export class Robot<
       )
         return;
     }
-    run.lastAttemptedCandleOpenMs = time;
     if (crossing && time > (run.blockedThrough ?? -Infinity))
       await this.trade(run, session, crossing, revision);
   }
@@ -1559,9 +1592,10 @@ export class Robot<
     this.publish();
     if (this.recovery) return;
     run.deferredClose = undefined;
+    session.openingExitPending = false;
     if (this.protection) {
       const time = session.latestCompleted ?? deferred.reverse?.signal.candleTime ?? this.now();
-      run.blockedThrough = Math.max(run.blockedThrough ?? -Infinity, time);
+      this.blockClosingSignalsThrough(run, time);
       await this.checkLiveProtection(run, () => this.run === run && run.session === session, time);
       return;
     }
@@ -1603,14 +1637,20 @@ export class Robot<
       (observation.status === 'triggered' && observation.childStatus !== 'terminal')
     )
       return null;
-    const evidence = await this.proveStopInactive(run.config, protection, live, false, true);
+    const evidence = await this.proveStopInactive(run.config, protection, live, false, true).catch(
+      (error: unknown) => {
+        if (error instanceof StopFillNotReflected) return null;
+        throw error;
+      },
+    );
+    if (!evidence) return null;
     // The next opening can be processed before the preceding close signal is drained.
     const previousTime = time - timeframeMs[run.config.timeframe];
-    if (
-      !this.stopClosedDuringCandle(run, time, evidence) &&
-      !(atOpening && this.stopClosedDuringCandle(run, previousTime, evidence))
-    )
-      run.blockedThrough = Math.max(run.blockedThrough ?? -Infinity, time);
+    if (this.stopClosedDuringCandle(run, time, evidence)) {
+      if (atOpening) this.blockClosingSignalsThrough(run, previousTime);
+    } else if (!atOpening || !this.stopClosedDuringCandle(run, previousTime, evidence)) {
+      this.blockClosingSignalsThrough(run, time);
+    }
     if (
       live() &&
       !run.stopRecoveryAttempted &&
@@ -1629,6 +1669,10 @@ export class Robot<
     if (outcome.kind === 'pending' && live()) run.deferredClose = { id: outcome.id };
     run.improvedPosition = undefined;
     this.publish();
+  }
+
+  private blockClosingSignalsThrough(run: Run<C, H>, time: number) {
+    run.blockedThrough = Math.max(run.blockedThrough ?? -Infinity, time);
   }
 
   private stopClosedDuringCandle(
@@ -1829,7 +1873,7 @@ export class Robot<
   ) {
     return (
       this.signalCurrent(run, session, signal.candleTime, revision, now) &&
-      (signal.strategy.reason !== 'gap-entry' ||
+      (signal.openingPrice === undefined ||
         ((session.latestCompleted ?? -Infinity) < signal.candleTime &&
           now < signal.candleTime + timeframeMs[run.config.timeframe]))
     );
@@ -1865,7 +1909,7 @@ export class Robot<
       if (!stillLive()) return;
       const lots = entryLots(
         sizing.freeMoney,
-        Number(signal.strategy.open ?? signal.strategy.close),
+        signal.openingPrice ?? Number(signal.strategy.close),
         sizing.pointValue,
       );
       if (!lots || lots > 2_147_483_647) return;
@@ -2099,7 +2143,7 @@ export class Robot<
       increase?.nextPosition ??
       openImprovedPosition(
         intent.direction === 'buy' ? 1 : -1,
-        Number(signal.strategy.open ?? signal.strategy.close),
+        signal.openingPrice ?? Number(signal.strategy.close),
         Number(signal.strategy.atr),
         intent.lots,
         this.improved!.parameters,
@@ -2167,7 +2211,7 @@ export class Robot<
     }
     const marginOk = increase
       ? await this.improved!.protection.canIncrease!(run.config, intent).catch(() => false)
-      : signal.strategy.reason !== 'gap-entry' ||
+      : signal.openingPrice === undefined ||
         (await this.improved!.protection.canEnter(run.config, intent).catch(() => false));
     const finalAccountError = await this.recheckPosition(run.config, intent.fromPosition);
     const invalidStatus = invalid(!!finalAccountError || !marginOk);

@@ -503,6 +503,63 @@ test('a gap flattens the accumulated position, resizes the entry and checks the 
   );
 });
 
+test('a crossing on the previous close does not undo a gap reversal at the same timestamp', async () => {
+  const h = setup({ nativeProtection: true, submitProtection: 'confirmed' });
+  await enterLong(h);
+  const below = candle(start + 2 * hour, 99);
+  const above = candle(start + 3 * hour, 101);
+  const gap = { ...candle(start + 4 * hour, 98), complete: false };
+  h.emit({ stream: 'live', history: history([below]) }, above.time);
+  h.emit(
+    {
+      stream: 'live',
+      history: history([above, gap]),
+      freshCandleTime: above.time,
+      openedCandleTime: gap.time,
+    },
+    gap.time,
+  );
+  await setImmediate();
+  assert.deepEqual(
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [8, 0, -9],
+  );
+});
+
+test('a stop at the next opening cannot authorize a crossing with the same timestamp', async () => {
+  let hit = false;
+  const time = start + 3 * hour;
+  const h = setup({
+    nativeProtection: true,
+    submitProtection: 'confirmed',
+    lookup: () =>
+      hit
+        ? { status: 'triggered', childId: 'native', childStatus: 'terminal' }
+        : { status: 'active' },
+    closeEvidence: async () => ({ status: 'triggered', triggeredAtMs: time, childIds: ['native'] }),
+    childEvidence: async () => ({ terminal: true, executedLots: 8 }),
+  });
+  await enterLong(h);
+  hit = true;
+  h.setPosition(0);
+  const closed = candle(time - hour, 99);
+  const opened = { ...candle(time, 90), complete: false };
+  h.emit(
+    {
+      stream: 'live',
+      history: history([closed, opened]),
+      freshCandleTime: closed.time,
+      openedCandleTime: time,
+    },
+    time,
+  );
+  await setImmediate();
+  assert.deepEqual(
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [8],
+  );
+});
+
 test('a closing signal survives reconciliation of the gap exit after the opening signal expires', async () => {
   let completeExit = false;
   const h = setup({
@@ -818,48 +875,56 @@ for (const { offset, nextOpening } of [
   });
 }
 
-test('a closing signal waits for the opening stop child to finish', async () => {
-  let childStatus: 'active' | 'terminal' | undefined;
-  const time = start + 2 * hour;
-  const h = setup({
-    nativeProtection: true,
-    submitProtection: 'confirmed',
-    lookup: () =>
-      childStatus ? { status: 'triggered', childId: 'native', childStatus } : { status: 'active' },
-    closeEvidence: async () => ({
-      status: 'triggered',
-      childIds: ['native'],
-      triggeredAtMs: time,
-    }),
-    childEvidence: async () => ({ terminal: true, executedLots: 8 }),
-  });
-  await enterLong(h);
-  childStatus = 'active';
-  const stopped = candle(time, 90);
-  h.emit(
-    {
-      stream: 'live',
-      history: history([{ ...stopped, complete: false }]),
-      openedCandleTime: time,
-    },
-    time,
-  );
-  await setImmediate();
-  await complete(h, stopped);
-  assert.deepEqual(
-    h.orders.map(({ targetPosition }) => targetPosition),
-    [8],
-  );
+for (const waitingFor of [
+  'the opening stop child to finish',
+  'the broker position to reach zero',
+]) {
+  test(`a closing signal waits for ${waitingFor}`, async () => {
+    let childStatus: 'active' | 'terminal' | undefined;
+    const time = start + 2 * hour;
+    const h = setup({
+      nativeProtection: true,
+      submitProtection: 'confirmed',
+      lookup: () =>
+        childStatus
+          ? { status: 'triggered', childId: 'native', childStatus }
+          : { status: 'active' },
+      closeEvidence: async () => ({
+        status: 'triggered',
+        childIds: ['native'],
+        triggeredAtMs: time,
+      }),
+      childEvidence: async () => ({ terminal: true, executedLots: 8 }),
+    });
+    await enterLong(h);
+    childStatus = 'active';
+    const stopped = candle(time, 90);
+    h.emit(
+      {
+        stream: 'live',
+        history: history([{ ...stopped, complete: false }]),
+        openedCandleTime: time,
+      },
+      time,
+    );
+    await setImmediate();
+    if (waitingFor === 'the broker position to reach zero') childStatus = 'terminal';
+    await complete(h, stopped);
+    assert.deepEqual(
+      h.orders.map(({ targetPosition }) => targetPosition),
+      [8],
+    );
 
-  childStatus = 'terminal';
-  h.setPosition(0);
-  h.emit({ stream: 'live', history: history([stopped]) }, time + hour + 1);
-  await setImmediate();
-  assert.deepEqual(
-    h.orders.map(({ targetPosition }) => targetPosition),
-    [8, -10],
-  );
-});
+    childStatus = 'terminal';
+    h.setPosition(0);
+    h.emit({ stream: 'live', history: history([stopped]) }, time + hour + 1);
+    await setImmediate();
+    assert.deepEqual(
+      h.orders.map(({ targetPosition }) => targetPosition),
+      [8, -10],
+    );
+  });
+}
 
 for (const when of ['within the candle', 'after the next close', 'after reconnect'] as const) {
   test(`a deferred reversal reconciles the same order ${when}`, async () => {
