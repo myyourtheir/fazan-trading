@@ -170,10 +170,24 @@ export function trailStop(
   };
 }
 
-export function gapAgainstPosition(side: Side, open: number, previousConfirmedEma: number) {
-  return (
-    Number.isFinite(open) &&
-    Number.isFinite(previousConfirmedEma) &&
-    side * (open - previousConfirmedEma) < 0
-  );
+export function gapAgainstPosition(
+  side: Side,
+  open: number,
+  previous: { close: number; ema: number | null },
+  priceStep: number | null | undefined,
+) {
+  if (
+    !Number.isFinite(open) ||
+    !Number.isFinite(previous.close) ||
+    previous.ema === null ||
+    !Number.isFinite(previous.ema) ||
+    priceStep == null ||
+    !Number.isFinite(priceStep) ||
+    priceStep <= 0
+  )
+    return false;
+  const gap = side * (previous.close - open);
+  // Subtraction of decimal quotes can round a full tick slightly below the tick size.
+  const roundingError = Math.max(Math.abs(open), Math.abs(previous.close)) * Number.EPSILON;
+  return gap > 0 && gap + roundingError >= priceStep && side * (open - previous.ema) < 0;
 }

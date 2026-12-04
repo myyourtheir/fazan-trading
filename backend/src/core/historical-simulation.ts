@@ -48,7 +48,7 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
   const equity = [{ time: data.from, value: parameters.initialMoney }];
   let indicators = initialIndicators();
   let surfingSide: Side | null = null;
-  let previousEma: number | undefined;
+  let previousCandle: BacktestChartCandle | undefined;
   let model: ImprovedPosition | null = null;
   let position = 0;
   let average = 0;
@@ -107,7 +107,7 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
   };
   const observe = (candle: BacktestChartCandle): Side | null => {
     const { ema } = candle;
-    previousEma = ema ?? undefined;
+    previousCandle = candle;
     if (improved) {
       const observed = observeCompleted(
         indicators,
@@ -186,8 +186,8 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
     else if (
       model &&
       atBucketOpen &&
-      previousEma !== undefined &&
-      gapAgainstPosition(model.side, open, previousEma)
+      previousCandle &&
+      gapAgainstPosition(model.side, open, previousCandle, priceStep)
     )
       protect('gap', open, true);
     if (model && simultaneousTrail) model = simultaneousTrail;

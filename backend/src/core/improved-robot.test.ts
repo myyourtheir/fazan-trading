@@ -164,6 +164,9 @@ function setup(
         return options.margin!();
       },
     }),
+    async priceStep() {
+      return 0.5;
+    },
     async sizing() {
       if (options.sizing) return options.sizing();
       return { freeMoney: options.freeMoney ?? 1000, pointValue: 1 };
@@ -426,6 +429,43 @@ test('an opposing close exits through the guarded stop path, then sizes the reve
   assert.ok(events.indexOf('cancel-stop') < events.indexOf('send-order:' + orders[1].id));
   assert.equal(robot.status().protection?.lots, 4);
 });
+
+for (const { previous, open, exits } of [
+  { previous: 99, open: 99, exits: false },
+  { previous: 99, open: 98.9, exits: false },
+  { previous: 99, open: 99.5, exits: false },
+  { previous: 101, open: 100, exits: false },
+  { previous: 99, open: 98.5, exits: true },
+]) {
+  for (const side of [1, -1]) {
+    test(`opening ${previous} → ${open} for side ${side}: gap exit ${exits}`, async () => {
+      const h = setup({ nativeProtection: true, submitProtection: 'confirmed' });
+      const mirror = (price: number) => 100 + side * (price - 100);
+      await h.robot.start();
+      h.emit({ stream: 'live', history: history([candle(start, mirror(99))]) }, start);
+      await complete(h, candle(start + hour, mirror(101)));
+      h.emit(
+        { stream: 'live', history: history([candle(start + 2 * hour, mirror(previous))]) },
+        start + 3 * hour,
+      );
+      const opened = candle(start + 3 * hour, mirror(open));
+      h.emit(
+        {
+          stream: 'live',
+          history: history([{ ...opened, complete: false }]),
+          openedCandleTime: opened.time,
+        },
+        opened.time,
+      );
+      await setImmediate();
+      const initial = side === 1 ? 8 : -9;
+      assert.deepEqual(
+        h.orders.map(({ targetPosition }) => targetPosition),
+        exits ? [initial, 0] : [initial],
+      );
+    });
+  }
+}
 
 test('opening gap exits without waiting for completion or reversing on the same candle', async () => {
   const { robot, orders, emit } = setup({ nativeProtection: true, submitProtection: 'confirmed' });

@@ -45,7 +45,7 @@ test('size, fixed add thresholds, and monotonic trailing work in both directions
     assert.equal(trailed.stop, 100 + side * 6);
     assert.equal(trailStop(trailed, 100 + side * 11, 10, p).stop, trailed.stop);
     assert.equal(trailStop(trailed, 100 + side * 9, 1, p), trailed);
-    assert.equal(gapAgainstPosition(side, 100 - side, 100), true);
-    assert.equal(gapAgainstPosition(side, 100, 100), false);
+    assert.equal(gapAgainstPosition(side, 100 - side, { close: 100, ema: 100 }, 1), true);
+    assert.equal(gapAgainstPosition(side, 100, { close: 100 + side, ema: 100 }, 1), false);
   }
 });

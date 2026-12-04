@@ -148,6 +148,9 @@ function setup() {
       if (memory.state.protection?.pendingAttempt?.kind === 'close') return closeLookup;
       return observation;
     },
+    async priceStep() {
+      return 0.5;
+    },
     async sizing() {
       return { freeMoney: 1, pointValue: 1 };
     },

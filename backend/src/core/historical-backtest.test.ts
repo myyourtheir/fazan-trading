@@ -154,6 +154,28 @@ test('a stop skipped at the opening wins over a simultaneous adverse gap', async
   );
 });
 
+for (const { open, gap } of [
+  { open: 102, gap: false },
+  { open: 102.1, gap: false },
+  { open: 102.5, gap: true },
+]) {
+  test(`historical opening at ${open} checks the price step for a short gap`, async () => {
+    const { backtest } = historicalFixture([
+      bar(moscowMidnight - 2 * hour, 99),
+      bar(moscowMidnight - hour, 101),
+      bar(start, 101, 99),
+      bar(start + hour, 99, 102),
+      // A new calculation session discards the preceding close signal.
+      bar(start + 3 * hour, open),
+    ]);
+    const result = await backtest.run(improvedRun);
+    assert.deepEqual(
+      result.executions.map(({ reason }) => reason),
+      gap ? ['entry', 'gap'] : ['entry'],
+    );
+  });
+}
+
 test('a closing crossing can open a new position after an intrabar stop', async () => {
   const stoppedCandle = start + hour;
   const { backtest, minutes } = historicalFixture([

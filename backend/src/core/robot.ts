@@ -149,6 +149,7 @@ export interface ImprovedProtection {
     protection: Protection,
     childId: string,
   ): Promise<{ terminal: boolean; executedLots: number | null }>;
+  priceStep(config: TradingConfig): Promise<number | null>;
   sizing(config: TradingConfig): Promise<{ freeMoney: number; pointValue: number }>;
   // Broker margin check for the entire proposed increase, not the entry sizing formula.
   canIncrease?(config: TradingConfig, order: OrderIntent): Promise<boolean>;
@@ -222,6 +223,7 @@ type Run<C extends TradingConfig, H> = {
   stopped?: boolean;
   unsubscribe?: () => void;
   lastOpened?: number;
+  priceStep?: number | null;
   blockedThrough?: number;
   reconnect?: { history: H; cutoff: number; generation: number };
   reconnectGeneration?: number;
@@ -356,7 +358,8 @@ export class Robot<
       this.validateTradingConfig(config);
       await this.broker.verifySelection(config);
       await this.readPosition(config, true);
-      return { config, hasConfirmedEntry: false };
+      const priceStep = await this.improved?.protection.priceStep(config);
+      return { config, priceStep, hasConfirmedEntry: false };
     });
   }
 
@@ -588,7 +591,7 @@ export class Robot<
   }
 
   private async beginTradingRun(
-    prepare: () => Promise<{ config: C; hasConfirmedEntry: boolean }>,
+    prepare: () => Promise<{ config: C; hasConfirmedEntry: boolean; priceStep?: number | null }>,
     recovery?: Recovery,
   ) {
     const previousMode = this.mode;
@@ -598,12 +601,13 @@ export class Robot<
     this.position = null;
     this.publish();
     try {
-      const { config, hasConfirmedEntry } = await prepare();
+      const prepared = await prepare();
+      const { config } = prepared;
       if (this.mode !== 'starting') {
         this.publish();
         return;
       }
-      const next: Run<C, H> = { config, lastAttemptedCandleOpenMs: -Infinity, hasConfirmedEntry };
+      const next: Run<C, H> = { ...prepared, lastAttemptedCandleOpenMs: -Infinity };
       this.run = run = next;
       this.reason = null;
       const unsubscribe = await this.market.subscribe(
@@ -1360,7 +1364,18 @@ export class Robot<
       run.blockedThrough = opened.time;
       return;
     }
-    if (!gapAgainstPosition(side, opened.open, previous.confirmedEma)) return;
+    if (
+      !gapAgainstPosition(
+        side,
+        opened.open,
+        {
+          close: previous.close,
+          ema: previous.confirmedEma,
+        },
+        run.priceStep,
+      )
+    )
+      return;
     const signalTime = opened.time;
     await this.closeLiveProtection(run, protection, live, {
       type: 'signal',
@@ -1383,15 +1398,23 @@ export class Robot<
     return previous;
   }
 
-  private priorityOpening(session: LiveSession<H>, protection: StoredProtection) {
+  private priorityOpening(run: Run<C, H>, session: LiveSession<H>, protection: StoredProtection) {
     const opened = session.queuedOpen;
     if (!opened) return false;
     const side = protection.direction === 'sell' ? 1 : -1;
-    const ema = this.previousCompleted(session, opened.time)?.confirmedEma;
+    const previous = this.previousCompleted(session, opened.time);
     return (
       side * (opened.open - protection.stop) <= 0 ||
-      ema == null ||
-      gapAgainstPosition(side, opened.open, ema)
+      previous?.confirmedEma == null ||
+      gapAgainstPosition(
+        side,
+        opened.open,
+        {
+          close: previous.close,
+          ema: previous.confirmedEma,
+        },
+        run.priceStep,
+      )
     );
   }
 
@@ -1654,7 +1677,7 @@ export class Robot<
         if (await improved.protection.canIncrease(run.config, intent)) add = intent;
       }
     }
-    if (!current() || this.priorityOpening(session, protection)) return;
+    if (!current() || this.priorityOpening(run, session, protection)) return;
     if (!add && stop === protection.stop) {
       run.improvedPosition = { ...trailed, stop };
       return;
@@ -1679,7 +1702,7 @@ export class Robot<
       run.improvedPosition = undefined;
       return;
     }
-    const actionable = () => current() && !this.priorityOpening(session, protection);
+    const actionable = () => current() && !this.priorityOpening(run, session, protection);
     const plan = { id: randomUUID(), stop: actionable() ? stop : protection.stop };
     if (add && actionable()) {
       const signal: LiveSignal = {
@@ -2064,7 +2087,7 @@ export class Robot<
       if (this.mode === 'stopped') return 'stopped-before-send';
       if (this.run !== run || run.session !== session) return 'feed-lost-before-send';
       if (accountProblem) return 'account-check-failed-before-send';
-      if (increase && this.priorityOpening(session, increase.previousProtection))
+      if (increase && this.priorityOpening(run, session, increase.previousProtection))
         return 'stale-signal-before-send';
       const now = this.now();
       if (!this.signalCurrent(run, session, signal.candleTime, revision, now))
