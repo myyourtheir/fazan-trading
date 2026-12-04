@@ -252,6 +252,36 @@ test('improved surfing protects on the first confirmed price after an excluded b
     [
       [historyStart + hour, 'entry', 101],
       [historyStart + 3 * hour, 'gap', 98],
+      [historyStart + 3 * hour, 'reversal-entry', 98],
+    ],
+  );
+});
+
+test('improved surfing trades a closing crossing after a stop wins over the opening gap', async (t) => {
+  const opening = historyStart + 2 * hour;
+  const fixture = historicalFixture([
+    historicalBar(moscowMidnight - 2 * hour, 101),
+    historicalBar(moscowMidnight - hour, 99),
+    historicalBar(historyStart, 99, 101),
+    historicalBar(historyStart + hour, 101, 102),
+    historicalBar(opening, 90),
+    historicalBar(opening + hour, 90),
+  ]);
+  const { request, authorize } = await serve(t, data().broker, undefined, fixture.backtest);
+  const response = await request('backtest/run', improvedRun, await authorize());
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    response.body.executions.map(
+      ({ time, reason, direction }: { time: number; reason: string; direction: string }) => [
+        time,
+        reason,
+        direction,
+      ],
+    ),
+    [
+      [historyStart + hour, 'entry', 'buy'],
+      [opening, 'stop', 'sell'],
+      [opening + hour, 'entry', 'sell'],
     ],
   );
 });

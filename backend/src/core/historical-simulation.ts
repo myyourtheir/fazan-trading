@@ -57,7 +57,6 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
   let fees = 0;
   let peak = parameters.initialMoney;
   let maxDrawdown = 0;
-  let blockedBar = -Infinity;
 
   const openResult = (price: number) => (price - average) * position * pointValue - entryFees;
   const value = (price: number) => parameters.initialMoney + closed + openResult(price);
@@ -105,6 +104,23 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
     const immediateLoss = (price - base) * delta * pointValue;
     return value(base) - commission - immediateLoss >= requiredMargin(position + delta, base);
   };
+  const enter = (
+    time: number,
+    open: number,
+    signalPrice: number,
+    side: Side,
+    atr: number | null,
+    reason: 'entry' | 'reversal-entry',
+  ) => {
+    const lots =
+      parameters.kind === 'surfing'
+        ? parameters.lots
+        : entryLots(value(open), signalPrice, pointValue);
+    if (lots <= 0 || lots > 2_147_483_647 || !affordable(open, side * lots)) return;
+    fill(time, open, side * lots, reason);
+    if (improved && atr !== null)
+      model = openImprovedPosition(side, signalPrice, atr, lots, improved);
+  };
   const observe = (candle: BacktestChartCandle): Side | null => {
     const { ema } = candle;
     previousCandle = candle;
@@ -145,7 +161,6 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
       const signalTime = candle.time + interval;
       const crossing = observe(candle);
       const atr = indicators.atr;
-      if (candle.time <= blockedBar) continue;
       const eligible =
         data.sessionByBucket.get(candle.time) === session &&
         data.sessionByBucket.get(signalTime) === session &&
@@ -175,25 +190,36 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
 
     mark(open);
     const atBucketOpen = bucket !== lastBucket;
-    const protect = (reason: 'stop' | 'gap', base: number, blocksClose: boolean) => {
+    const protect = (reason: 'stop' | 'gap', base: number) => {
       fill(time, base, -position, reason);
       model = null;
-      if (blocksClose) blockedBar = bucket;
     };
     // Protection already in force has priority at the opening print, including after breaks.
     const stoppedAtOpen = model !== null && model.side * (open - model.stop) <= 0;
-    if (stoppedAtOpen) protect('stop', open, false);
-    else if (
+    const gapSide =
+      !stoppedAtOpen &&
       model &&
       atBucketOpen &&
       previousCandle &&
       gapAgainstPosition(model.side, open, previousCandle, priceStep)
-    )
-      protect('gap', open, true);
-    if (model && simultaneousTrail) model = simultaneousTrail;
+        ? model.side === 1
+          ? -1
+          : 1
+        : null;
+    if (stoppedAtOpen) protect('stop', open);
+    else if (gapSide) {
+      protect('gap', open);
+      const { atr } = indicators;
+      if (
+        improved &&
+        ordinaryTradingDay(time, improved.tradeWeekends) &&
+        actionableCrossing(gapSide, open, atr, improved)
+      )
+        enter(time, open, open, gapSide, atr, 'reversal-entry');
+    } else if (model && simultaneousTrail) model = simultaneousTrail;
     lastBucket = bucket;
 
-    if (signalAtOpen && !stoppedAtOpen && blockedBar < bucket) {
+    if (signalAtOpen && !stoppedAtOpen && !gapSide) {
       if (signalAtOpen.kind === 'add-on' && model) {
         const delta = model.side * model.entryLots;
         if (Math.abs(position + delta) <= 2_147_483_647 && affordable(open, delta)) {
@@ -207,22 +233,14 @@ export function simulateHistory(parameters: FullBacktestParameters, data: Histor
           fill(time, open, -position, 'reversal-exit');
           model = null;
         }
-        const lots =
-          parameters.kind === 'surfing'
-            ? parameters.lots
-            : entryLots(value(open), close, pointValue);
-        if (lots > 0 && lots <= 2_147_483_647 && affordable(open, side * lots)) {
-          fill(time, open, side * lots, reversal ? 'reversal-entry' : 'entry');
-          if (improved && atr !== null)
-            model = openImprovedPosition(side, close, atr, lots, improved);
-        }
+        enter(time, open, close, side, atr, reversal ? 'reversal-entry' : 'entry');
       }
     }
 
     if (model) {
       const stop = model.stop;
-      if (model.side * (open - stop) <= 0) protect('stop', open, false);
-      else if (model.side === 1 ? low <= stop : high >= stop) protect('stop', stop, false);
+      if (model.side * (open - stop) <= 0) protect('stop', open);
+      else if (model.side === 1 ? low <= stop : high >= stop) protect('stop', stop);
     }
     equity.push({ time: time + minute, value: mark(bar.close) });
   }

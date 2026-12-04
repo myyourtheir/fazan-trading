@@ -151,6 +151,7 @@ export interface ImprovedProtection {
   ): Promise<{ terminal: boolean; executedLots: number | null }>;
   priceStep(config: TradingConfig): Promise<number | null>;
   sizing(config: TradingConfig): Promise<{ freeMoney: number; pointValue: number }>;
+  canEnter(config: TradingConfig, order: OrderIntent): Promise<boolean>;
   // Broker margin check for the entire proposed increase, not the entry sizing formula.
   canIncrease?(config: TradingConfig, order: OrderIntent): Promise<boolean>;
 }
@@ -232,7 +233,8 @@ type Run<C extends TradingConfig, H> = {
   stopRecoveryAttempted?: boolean;
   deferredClose?: {
     id: string;
-    reverse?: { signal: LiveSignal; revision: number; hours: { start: number; end: number } };
+    opening?: true;
+    reverse?: { signal: LiveSignal; revision: number; hours?: { start: number; end: number } };
   };
 };
 type Selection = Pick<TradingConfig, 'accountId' | 'instrumentUid'>;
@@ -857,22 +859,10 @@ export class Robot<
     return { closeProof, account, fromPosition, current };
   }
 
-  private async closeProtected(
-    config: TradingConfig,
-    protection: StoredProtection,
-    epoch: number,
-    automatic?: { context: OrderContext; canDispatch: () => boolean; cancel: boolean },
-  ) {
-    const canDispatch = () =>
-      epoch === this.stoppedEpoch && (!automatic || automatic.canDispatch());
-    const evidence = await this.proveStopInactive(
-      config,
-      protection,
-      canDispatch,
-      automatic?.cancel ?? true,
-      !!automatic,
-    );
-    return this.closeAfterProof(config, evidence, canDispatch, automatic?.context);
+  private async closeProtected(config: TradingConfig, protection: StoredProtection, epoch: number) {
+    const canDispatch = () => epoch === this.stoppedEpoch;
+    const evidence = await this.proveStopInactive(config, protection, canDispatch, true);
+    return this.closeAfterProof(config, evidence, canDispatch);
   }
 
   private async closeAfterProof(
@@ -1204,10 +1194,21 @@ export class Robot<
     }
     if (this.improved && run.deferredClose && !initialSnapshot) {
       session.checkDeferredClose = true;
-      this.drainMarket(run, session, history);
-      return;
+      if (!run.deferredClose.opening) {
+        this.drainMarket(run, session, history);
+        return;
+      }
     }
-    if (this.recovery) return;
+    if (
+      this.recovery &&
+      !run.deferredClose?.opening &&
+      !(
+        this.recovery.linkedClose &&
+        this.recovery.order.context.type === 'signal' &&
+        this.recovery.order.context.strategy.reason === 'gap'
+      )
+    )
+      return;
     if (this.improved) {
       if (
         session.queuedFresh !== undefined &&
@@ -1297,10 +1298,12 @@ export class Robot<
   private drainMarket(run: Run<C, H>, session: LiveSession<H>, history: H) {
     if (!this.improved || this.pending || this.run !== run || run.session !== session) return;
     if (run.deferredClose) {
-      if (session.checkDeferredClose || session.queuedFresh !== undefined || session.queuedOpen) {
+      if (session.checkDeferredClose) {
         session.checkDeferredClose = false;
-        session.queuedFresh = undefined;
-        session.queuedOpen = undefined;
+        if (!run.deferredClose.opening) {
+          session.queuedFresh = undefined;
+          session.queuedOpen = undefined;
+        }
         this.runMarketOperation(run, session, history, this.checkDeferredClose(run, session));
       }
       return;
@@ -1348,10 +1351,9 @@ export class Robot<
     session: LiveSession<H>,
     opened: MarketHistory['candles'][number],
   ) {
-    const previous = this.previousCompleted(session, opened.time);
-    const side = this.protection?.direction === 'sell' ? 1 : -1;
     const live = () => this.run === run && run.session === session;
     const protection = await this.checkLiveProtection(run, live, opened.time, true);
+    const previous = this.previousCompleted(session, opened.time);
     if (
       !protection ||
       !previous ||
@@ -1363,6 +1365,7 @@ export class Robot<
       !live()
     )
       return;
+    const side = protection.direction === 'sell' ? 1 : -1;
     if (side * (opened.open - protection.stop) <= 0) return;
     if (
       !gapAgainstPosition(
@@ -1376,19 +1379,59 @@ export class Robot<
       )
     )
       return;
-    const signalTime = opened.time;
-    await this.closeLiveProtection(run, protection, live, {
-      type: 'signal',
-      candleTime: opened.time,
-      signalTime,
-      strategy: {
-        kind: 'improved-surfing',
-        reason: 'gap',
-        open: opened.open,
-        ema: previous.confirmedEma,
-      },
-    });
-    run.blockedThrough = opened.time;
+    const time = opened.time;
+    const revision = session.revision ?? 0;
+    const targetPosition = side === 1 ? -1 : 1;
+    const atr = this.improvedCompletion(session, previous.time)?.atr ?? null;
+    const strategy = {
+      kind: 'improved-surfing',
+      reason: 'gap',
+      open: opened.open,
+      ema: previous.confirmedEma,
+    };
+    const signal: LiveSignal = {
+      candleTime: time,
+      signalTime: time,
+      targetPosition,
+      strategy: { ...strategy, reason: 'gap-entry', atr },
+    };
+    const current = () =>
+      live() && this.entrySignalCurrent(run, session, signal, revision, this.now());
+    if (!current()) return;
+    const reverse =
+      actionableCrossing(targetPosition, opened.open, atr, this.improved!.parameters) &&
+      ordinaryTradingDay(time, this.improved!.parameters.tradeWeekends)
+        ? { signal, revision }
+        : undefined;
+    let closedByGap: boolean;
+    try {
+      const evidence = await this.proveStopInactive(run.config, protection, live, true, true);
+      const native = evidence.current.closeObservation?.status === 'triggered';
+      if (native && !this.stopClosedDuringCandle(run, time, evidence))
+        run.blockedThrough = Math.max(run.blockedThrough ?? -Infinity, time);
+      const outcome = await this.closeAfterProof(run.config, evidence, live, {
+        type: 'signal',
+        candleTime: time,
+        signalTime: time,
+        strategy: native ? { ...strategy, reason: 'protection-recovery' } : strategy,
+      });
+      if (outcome.kind === 'pending' && live()) {
+        run.deferredClose = {
+          id: outcome.id,
+          opening: true,
+          reverse: native ? undefined : reverse,
+        };
+        session.checkDeferredClose = session.queuedFresh !== undefined || !!session.queuedOpen;
+      }
+      if (!this.protection && this.position === 0) run.improvedPosition = undefined;
+      closedByGap = outcome.kind === 'market';
+    } catch (error) {
+      await this.refreshCloseRecovery().catch(() => {});
+      throw error;
+    } finally {
+      this.publish();
+    }
+    if (closedByGap && reverse && current()) await this.trade(run, session, signal, revision);
   }
 
   private previousCompleted(session: LiveSession<H>, time: number) {
@@ -1481,6 +1524,7 @@ export class Robot<
       }
       if (!this.protection && this.position === 0) run.improvedPosition = undefined;
       if (outcome.kind === 'pending' && live()) {
+        session.checkDeferredClose = session.queuedFresh !== undefined || !!session.queuedOpen;
         run.deferredClose = {
           id: outcome.id,
           ...(!native && { reverse: { signal: crossing, revision, hours: hours! } }),
@@ -1498,30 +1542,6 @@ export class Robot<
       await this.trade(run, session, crossing, revision);
   }
 
-  private async closeLiveProtection(
-    run: Run<C, H>,
-    protection: StoredProtection,
-    live: () => boolean,
-    context: OrderContext,
-    cancel = true,
-  ) {
-    try {
-      const outcome = await this.closeProtected(run.config, protection, this.stoppedEpoch, {
-        context,
-        canDispatch: live,
-        cancel,
-      });
-      if (outcome.kind === 'pending' && live()) run.deferredClose = { id: outcome.id };
-      if (!this.protection && this.position === 0) run.improvedPosition = undefined;
-      return outcome;
-    } catch (error) {
-      await this.refreshCloseRecovery().catch(() => {});
-      throw error;
-    } finally {
-      this.publish();
-    }
-  }
-
   private async checkDeferredClose(run: Run<C, H>, session: LiveSession<H>) {
     const deferred = run.deferredClose!;
     const live = () =>
@@ -1529,8 +1549,8 @@ export class Robot<
     const eligible = (reverse: NonNullable<typeof deferred.reverse>) => {
       const now = this.now();
       return (
-        this.signalCurrent(run, session, reverse.signal.candleTime, reverse.revision, now) &&
-        this.eligibleSession(reverse.hours, reverse.signal.signalTime, now)
+        this.entrySignalCurrent(run, session, reverse.signal, reverse.revision, now) &&
+        (!reverse.hours || this.eligibleSession(reverse.hours, reverse.signal.signalTime, now))
       );
     };
     if (deferred.reverse && !eligible(deferred.reverse)) deferred.reverse = undefined;
@@ -1800,6 +1820,21 @@ export class Robot<
     );
   }
 
+  private entrySignalCurrent(
+    run: Run<C, H>,
+    session: LiveSession<H>,
+    signal: LiveSignal,
+    revision: number,
+    now: number,
+  ) {
+    return (
+      this.signalCurrent(run, session, signal.candleTime, revision, now) &&
+      (signal.strategy.reason !== 'gap-entry' ||
+        ((session.latestCompleted ?? -Infinity) < signal.candleTime &&
+          now < signal.candleTime + timeframeMs[run.config.timeframe]))
+    );
+  }
+
   private async trade(
     run: Run<C, H>,
     session: LiveSession<H>,
@@ -1828,7 +1863,11 @@ export class Robot<
       });
       if (!sizing) return;
       if (!stillLive()) return;
-      const lots = entryLots(sizing.freeMoney, Number(signal.strategy.close), sizing.pointValue);
+      const lots = entryLots(
+        sizing.freeMoney,
+        Number(signal.strategy.open ?? signal.strategy.close),
+        sizing.pointValue,
+      );
       if (!lots || lots > 2_147_483_647) return;
       targetPosition = signal.targetPosition * lots;
     }
@@ -1855,7 +1894,7 @@ export class Robot<
       ...delta,
     };
     if (this.improved) {
-      if (this.signalCurrent(run, session, signal.candleTime, revision, this.now()))
+      if (this.entrySignalCurrent(run, session, signal, revision, this.now()))
         await this.tradeGuarded(run, session, signal, intent, revision);
       return;
     }
@@ -2060,7 +2099,7 @@ export class Robot<
       increase?.nextPosition ??
       openImprovedPosition(
         intent.direction === 'buy' ? 1 : -1,
-        Number(signal.strategy.close),
+        Number(signal.strategy.open ?? signal.strategy.close),
         Number(signal.strategy.atr),
         intent.lots,
         this.improved!.parameters,
@@ -2096,7 +2135,7 @@ export class Robot<
       if (increase && this.priorityOpening(run, session, increase.previousProtection))
         return 'stale-signal-before-send';
       const now = this.now();
-      if (!this.signalCurrent(run, session, signal.candleTime, revision, now))
+      if (!this.entrySignalCurrent(run, session, signal, revision, now))
         return 'stale-signal-before-send';
       if (!this.eligibleSession(eligible, signal.signalTime, now))
         return 'session-ended-before-send';
@@ -2126,9 +2165,10 @@ export class Robot<
       await this.reloadGuardedAfterFailure(intent, unknownOrder);
       return;
     }
-    const marginOk =
-      !increase ||
-      (await this.improved!.protection.canIncrease!(run.config, intent).catch(() => false));
+    const marginOk = increase
+      ? await this.improved!.protection.canIncrease!(run.config, intent).catch(() => false)
+      : signal.strategy.reason !== 'gap-entry' ||
+        (await this.improved!.protection.canEnter(run.config, intent).catch(() => false));
     const finalAccountError = await this.recheckPosition(run.config, intent.fromPosition);
     const invalidStatus = invalid(!!finalAccountError || !marginOk);
     if (invalidStatus) {

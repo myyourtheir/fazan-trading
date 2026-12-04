@@ -71,6 +71,7 @@ function setup(
     nativeProtection?: boolean;
     maxAddOns?: number;
     margin?: () => boolean | Promise<boolean>;
+    gapMargin?: () => boolean | Promise<boolean>;
     cancelStop?: () => Promise<void>;
     closeEvidence?: NonNullable<ImprovedProtection['closeEvidence']>;
     childEvidence?: NonNullable<ImprovedProtection['childEvidence']>;
@@ -166,6 +167,9 @@ function setup(
     }),
     async priceStep() {
       return 0.5;
+    },
+    async canEnter() {
+      return options.gapMargin?.() ?? true;
     },
     async sizing() {
       if (options.sizing) return options.sizing();
@@ -337,7 +341,7 @@ test('the public historical run and Robot agree on entry, add-on, reversal and g
   const report = await backtest.run(improvedRun);
   assert.deepEqual(
     report.executions.map(({ reason }) => reason),
-    ['entry', 'add-on', 'reversal-exit', 'reversal-entry', 'gap'],
+    ['entry', 'add-on', 'reversal-exit', 'reversal-entry', 'gap', 'reversal-entry'],
   );
 
   let realized = 0;
@@ -461,36 +465,185 @@ for (const { previous, open, exits } of [
       const initial = side === 1 ? 8 : -9;
       assert.deepEqual(
         h.orders.map(({ targetPosition }) => targetPosition),
-        exits ? [initial, 0] : [initial],
+        exits ? [initial, 0, side === 1 ? -9 : 8] : [initial],
       );
     });
   }
 }
 
-test('opening gap exits without waiting for completion or reversing on the same candle', async () => {
-  const { robot, orders, emit } = setup({ nativeProtection: true, submitProtection: 'confirmed' });
-  await robot.start();
-  emit({ stream: 'live', history: history([candle(start, 99)]) }, start);
-  emit({
-    stream: 'live',
-    history: history([candle(start + hour, 101)]),
-    freshCandleTime: start + hour,
+test('a gap flattens the accumulated position, resizes the entry and checks the same candle close', async () => {
+  let sizingReads = 0;
+  const h = setup({
+    nativeProtection: true,
+    submitProtection: 'confirmed',
+    margin: () => true,
+    sizing: async () => ({ freeMoney: ++sizingReads === 1 ? 1000 : 510, pointValue: 1 }),
   });
-  await setImmediate();
-  const gap = candle(start + 2 * hour, 99);
-  emit(
+  await enterLong(h);
+  await complete(h, candle(start + 2 * hour, 110));
+  const preceding = candle(start + 3 * hour, 99);
+  h.emit({ stream: 'live', history: history([preceding]) }, start + 4 * hour);
+  const gap = { ...candle(start + 4 * hour, 101), open: 98, low: 98 };
+  h.emit(
     { stream: 'live', history: history([{ ...gap, complete: false }]), openedCandleTime: gap.time },
     gap.time,
   );
   await setImmediate();
   assert.deepEqual(
-    orders.map((order) => order.targetPosition),
-    [8, 0],
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [8, 16, 0, -4],
   );
-  emit({ stream: 'live', history: history([gap]), freshCandleTime: gap.time });
-  await setImmediate();
-  assert.equal(orders.length, 2);
+  assert.equal(h.orders[2].lots, 16);
+  assert.equal(h.robot.status().protection?.lots, 4);
+  assert.equal(h.robot.status().protection?.stop, 98 + 2 * 12);
+  await complete(h, gap);
+  assert.deepEqual(
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [8, 16, 0, -4, 0, 4],
+  );
 });
+
+test('a closing signal survives reconciliation of the gap exit after the opening signal expires', async () => {
+  let completeExit = false;
+  const h = setup({
+    nativeProtection: true,
+    submitProtection: 'confirmed',
+    observeOrder: (order) => (order.targetPosition === 0 && !completeExit ? 'new' : 'filled'),
+  });
+  await enterLong(h);
+  const gap = { ...candle(start + 2 * hour, 98), open: 99 };
+  h.emit(
+    { stream: 'live', history: history([{ ...gap, complete: false }]), openedCandleTime: gap.time },
+    gap.time,
+  );
+  await setImmediate();
+  completeExit = true;
+  await complete(h, gap);
+  assert.deepEqual(
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [8, 0, -9],
+  );
+  const { context } = h.orders[2];
+  assert.equal(context.type, 'signal');
+  assert.equal(context.signalTime, gap.time + hour);
+});
+
+test('a gap closes the entire accumulated short before opening a long', async () => {
+  const h = setup({ nativeProtection: true, submitProtection: 'confirmed', margin: () => true });
+  await h.robot.start();
+  h.emit({ stream: 'live', history: history([candle(start, 101)]) }, start);
+  await complete(h, candle(start + hour, 99));
+  await complete(h, candle(start + 2 * hour, 90));
+  const gap = { ...candle(start + 3 * hour, 101), complete: false };
+  h.emit({ stream: 'live', history: history([gap]), openedCandleTime: gap.time }, gap.time);
+  await setImmediate();
+  assert.deepEqual(
+    h.orders.map(({ targetPosition }) => targetPosition),
+    [-9, -18, 0, 8],
+  );
+  assert.equal(h.orders[2].lots, 18);
+  assert.equal(h.robot.status().protection?.lots, 8);
+});
+
+test('a partial native stop discovered during gap close only flattens the remaining lots', async () => {
+  let triggered = false;
+  const time = start + 2 * hour;
+  const h = setup({
+    nativeProtection: true,
+    submitProtection: 'confirmed',
+    cancelStop: async () => {
+      triggered = true;
+      h.setPosition(5);
+    },
+    closeEvidence: async () =>
+      triggered
+        ? { status: 'triggered', triggeredAtMs: time, childIds: ['native'] }
+        : { status: 'never-triggered' },
+    childEvidence: async () => ({ terminal: true, executedLots: 3 }),
+  });
+  await enterLong(h);
+  const gap = candle(time, 99);
+  h.emit(
+    { stream: 'live', history: history([{ ...gap, complete: false }]), openedCandleTime: time },
+    time,
+  );
+  await setImmediate();
+  await complete(h, gap);
+  assert.deepEqual(
+    h.orders.map(({ direction, lots }) => [direction, lots]),
+    [
+      ['buy', 8],
+      ['sell', 5],
+    ],
+  );
+  assert.equal(h.robot.status().position, 0);
+});
+
+for (const failure of ['margin', 'zero lots'] as const) {
+  test(`a gap only flattens when the reverse entry lacks ${failure}`, async () => {
+    let reads = 0;
+    const h = setup({
+      nativeProtection: true,
+      submitProtection: 'confirmed',
+      gapMargin: () => failure !== 'margin',
+      sizing: async () => ({
+        freeMoney: ++reads === 1 || failure !== 'zero lots' ? 1000 : 1,
+        pointValue: 1,
+      }),
+    });
+    await enterLong(h);
+    const gap = { ...candle(start + 2 * hour, 99), complete: false };
+    h.emit({ stream: 'live', history: history([gap]), openedCandleTime: gap.time }, gap.time);
+    await setImmediate();
+    assert.deepEqual(
+      h.orders.map(({ targetPosition }) => targetPosition),
+      [8, 0],
+    );
+    assert.equal(h.robot.status().protection, null);
+  });
+}
+
+for (const when of [
+  'within the candle',
+  'after the candle',
+  'after the session',
+  'after reconnect',
+] as const) {
+  test(`a gap reconciles the original exit ${when}`, async () => {
+    let completeExit = false;
+    const time = start + 2 * hour;
+    const h = setup({
+      nativeProtection: true,
+      submitProtection: 'confirmed',
+      session: async () => ({
+        start,
+        end: when === 'after the session' ? time + 60_000 : time + 4 * hour,
+      }),
+      observeOrder: (order) => (order.targetPosition === 0 && !completeExit ? 'new' : 'filled'),
+    });
+    await enterLong(h);
+    const opened = { ...candle(time, 99), complete: false };
+    h.emit({ stream: 'live', history: history([opened]), openedCandleTime: time }, time);
+    await setImmediate();
+    assert.equal(h.robot.status().recovery?.orderId, h.orders[1].id);
+    completeExit = true;
+    if (when === 'after reconnect') {
+      h.emit({ stream: 'disconnected' });
+      h.emit({ stream: 'live', history: history([opened]), recoveredAt: time + 1 }, time + 1);
+    } else {
+      const elapsed =
+        when === 'within the candle' ? 1 : when === 'after the session' ? 60_000 : hour;
+      h.emit({ stream: 'live', history: history([opened]) }, time + elapsed);
+    }
+    await setImmediate();
+    assert.equal(h.robot.status().recovery, undefined);
+    assert.deepEqual(
+      h.orders.map(({ targetPosition }) => targetPosition),
+      when === 'within the candle' ? [8, 0, -9] : [8, 0],
+    );
+    assert.equal(h.events.filter((event) => event === `send-order:${h.orders[1].id}`).length, 1);
+  });
+}
 
 test('adds fixed lots only once per candle; insufficient margin does not consume a threshold', async () => {
   let margin = false;
@@ -812,7 +965,7 @@ test('a gap received while an add-on is in preflight wins over the increase', as
   await setImmediate();
   assert.deepEqual(
     h.orders.map((order) => order.targetPosition),
-    [8, 0],
+    [8, 0, -9],
   );
 });
 

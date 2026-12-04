@@ -151,6 +151,9 @@ function setup() {
     async priceStep() {
       return 0.5;
     },
+    async canEnter() {
+      return true;
+    },
     async sizing() {
       return { freeMoney: 1, pointValue: 1 };
     },
